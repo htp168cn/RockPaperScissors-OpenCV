@@ -31,8 +31,18 @@ pip install opencv-python ultralytics numpy
 
 ### 3. Run the Application
 
+**Static image (default, no camera required):**
+
 ```bash
-python app.py
+python app.py --image images/snapshots-1.jpg
+```
+
+If a display is available, the game window opens and runs on the static frame. If no display is detected (e.g. a headless server), it renders one composited frame, saves it to `output/result_<image>.png`, prints the detections, and exits.
+
+**Live camera:**
+
+```bash
+python app.py --camera
 ```
 
 **Note:** If a virtual camera opens instead of your actual camera, press `N` to switch. Press `ESC` to exit.
