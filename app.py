@@ -23,11 +23,32 @@
 """
 
 import cv2
+import os
+import sys
 import time
 import math
 import random
+import argparse
 import numpy as np
 from ultralytics import YOLO
+
+# ────────────────────────────────────────────────────────────────────────────
+#  CLI 参数：默认用静态图片代替摄像头
+# ────────────────────────────────────────────────────────────────────────────
+
+def parse_args():
+    p = argparse.ArgumentParser(description="RPS PRO — 石头剪刀布视觉识别")
+    p.add_argument("--image", metavar="PATH",
+                   help="静态图片路径；不指定时自动选用 images/ 下的示例图")
+    p.add_argument("--camera", action="store_true",
+                   help="使用摄像头（默认：静态图片）")
+    p.add_argument("--no-display", action="store_true",
+                   help="无窗口模式：渲染一帧结果并保存到 output/")
+    p.add_argument("--output", default="output",
+                   help="无窗口模式的输出目录（默认 output）")
+    return p.parse_args()
+
+ARGS = parse_args()
 
 # ────────────────────────────────────────────────────────────────────────────
 #  COLOUR PALETTE  (all BGR)
@@ -613,19 +634,74 @@ try:
 except Exception as e:
     print(f"[ERROR] {e}"); exit(1)
 
-cap, cam_idx = get_camera(0)
-if cap is None:
-    print("[ERROR] No camera."); exit(1)
+WINDOW_NAME = "RPS PRO  |  Akshay Gurav"
 
-cv2.namedWindow("RPS PRO  |  Akshay Gurav", cv2.WINDOW_NORMAL)
-cv2.resizeWindow("RPS PRO  |  Akshay Gurav", WIN_W, WIN_H)
+# 无 DISPLAY 的 Linux 环境自动降级为无窗口模式，避免 imshow 崩溃
+HEADLESS = ARGS.no_display or (
+    sys.platform.startswith("linux") and not os.environ.get("DISPLAY")
+)
+
+# ── 输入源：默认静态图片，加 --camera 才用摄像头 ─────────────
+if ARGS.camera:
+    cap, cam_idx = get_camera(0)
+    if cap is None:
+        print("[ERROR] No camera."); exit(1)
+    source_label = f"camera{cam_idx}"
+
+    def read_frame():
+        return cap.read()
+else:
+    img_path = ARGS.image
+    if not img_path:
+        # 未指定时按优先级自动挑选一张示例图片
+        for cand in ("images/snapshots-1.jpg",
+                     "images/snapshots-2.jpg",
+                     "images/rock.png"):
+            if os.path.exists(cand):
+                img_path = cand
+                break
+    static_frame = cv2.imread(img_path) if img_path else None
+    if static_frame is None:
+        print(f"[ERROR] 无法读取图片: {img_path}"); exit(1)
+    source_label = os.path.splitext(os.path.basename(img_path))[0]
+    cap, cam_idx = None, -1
+    print(f"[OK]  静态图片: {img_path}  "
+          f"{static_frame.shape[1]}x{static_frame.shape[0]}")
+
+    def read_frame():
+        # 每帧返回同一张图片的副本，模拟持续视频流
+        return True, static_frame.copy()
+
+if HEADLESS:
+    print(f"[INFO] 无显示器，启用无窗口模式（结果保存到 {ARGS.output}/）")
+else:
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WINDOW_NAME, WIN_W, WIN_H)
+
+
+def show(canvas):
+    """有窗口时才显示；无头模式静默跳过。"""
+    if not HEADLESS:
+        cv2.imshow(WINDOW_NAME, canvas)
+
+
+def wait_key():
+    """无头模式返回 -1（无按键），否则返回按键码。"""
+    if HEADLESS:
+        return -1
+    return cv2.waitKey(1) & 0xFF
 
 # ────────────────────────────────────────────────────────────────────────────
 #  MAIN LOOP
 # ────────────────────────────────────────────────────────────────────────────
 
-state      = None
-phase      = PHASE_INPUT
+# 无头模式无法键盘输入回合数，跳过输入阶段直接渲染一帧
+if HEADLESS:
+    state = fresh_state(1, cam_idx)
+    phase = PHASE_PLAYING
+else:
+    state = None
+    phase = PHASE_INPUT
 inp_str    = ""
 inp_err    = ""
 fps        = 0.0
@@ -638,7 +714,7 @@ print("  SPACE → lock move  |  R → restart  |  N → cam  |  ESC")
 print("=" * 58 + "\n")
 
 while True:
-    ret, raw_frame = cap.read()
+    ret, raw_frame = read_frame()
     if not ret or raw_frame is None:
         fail_count += 1
         if fail_count > 30:
@@ -679,8 +755,8 @@ while True:
             "detections": detections, "_t": now,
         })
         draw_input_screen(canvas, inp_str, inp_err, now)
-        cv2.imshow("RPS PRO  |  Akshay Gurav", canvas)
-        key = cv2.waitKey(1) & 0xFF
+        show(canvas)
+        key = wait_key()
         if key == 27: break
         elif key == 13:   # ENTER
             try:
@@ -720,8 +796,22 @@ while True:
         cyc = WIN_H - 50 - 38
         put_centered(canvas, msg, cxc, cyc, fs=0.60, colour=col)
 
-        cv2.imshow("RPS PRO  |  Akshay Gurav", canvas)
-        key = cv2.waitKey(1) & 0xFF
+        show(canvas)
+
+        # 无头模式：保存这一帧渲染结果后退出，不进入键盘交互
+        if HEADLESS:
+            os.makedirs(ARGS.output, exist_ok=True)
+            out_path = os.path.join(ARGS.output, f"result_{source_label}.png")
+            cv2.imwrite(out_path, canvas)
+            print(f"[OK]  已保存渲染结果: {out_path}")
+            if detections:
+                detail = ", ".join(f"{n} {int(c*100)}%" for n, c in detections)
+                print(f"[DET] {detail}")
+            else:
+                print("[DET] 未检测到手势，可用 --image 指定更清晰的手势图")
+            break
+
+        key = wait_key()
         if key == 27: break
         elif key == ord(' '):
             if best_det and best_det[0] != "unknown":
@@ -733,15 +823,18 @@ while True:
         elif key == ord('r'):
             phase = PHASE_INPUT; inp_str = ""; inp_err = ""
         elif key == ord('n'):
-            cap.release()
-            cap, cam_idx = get_camera(cam_idx+1)
-            if cap is None: cap, cam_idx = get_camera(0)
+            if cap is None:
+                print("[INFO] 静态图片模式无法切换摄像头")
+            else:
+                cap.release()
+                cap, cam_idx = get_camera(cam_idx+1)
+                if cap is None: cap, cam_idx = get_camera(0)
 
     # ── COUNTDOWN ────────────────────────────────────────────────
     elif ph == PHASE_COUNTDOWN:
         canvas = build_frame(raw_frame, state)
-        cv2.imshow("RPS PRO  |  Akshay Gurav", canvas)
-        cv2.waitKey(1)
+        show(canvas)
+        wait_key()
 
         elapsed = now - state["countdown_start"]
         if elapsed >= COUNTDOWN_TIME:
@@ -764,8 +857,8 @@ while True:
     # ── RESULT ───────────────────────────────────────────────────
     elif ph == PHASE_RESULT:
         canvas = build_frame(raw_frame, state)
-        cv2.imshow("RPS PRO  |  Akshay Gurav", canvas)
-        cv2.waitKey(1)
+        show(canvas)
+        wait_key()
 
         if now - state["result_timer"] >= RESULT_TIME:
             state["round_num"] += 1
@@ -780,17 +873,22 @@ while True:
     # ── GAME OVER ────────────────────────────────────────────────
     elif ph == PHASE_GAME_OVER:
         canvas = build_frame(raw_frame, state)
-        cv2.imshow("RPS PRO  |  Akshay Gurav", canvas)
-        key = cv2.waitKey(1) & 0xFF
+        show(canvas)
+        key = wait_key()
         if key == 27: break
         elif key == ord('r'):
             phase = PHASE_INPUT; inp_str = ""; inp_err = ""
         elif key == ord('n'):
-            cap.release()
-            cap, cam_idx = get_camera(cam_idx+1)
-            if cap is None: cap, cam_idx = get_camera(0)
+            if cap is None:
+                print("[INFO] 静态图片模式无法切换摄像头")
+            else:
+                cap.release()
+                cap, cam_idx = get_camera(cam_idx+1)
+                if cap is None: cap, cam_idx = get_camera(0)
 
 
-cap.release()
-cv2.destroyAllWindows()
+if cap is not None:
+    cap.release()
+if not HEADLESS:
+    cv2.destroyAllWindows()
 print("\n[DONE]  Thanks for playing!  —  Akshay Gurav\n")
